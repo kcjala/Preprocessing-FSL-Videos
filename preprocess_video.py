@@ -6,6 +6,7 @@ import numpy as np
 from dataclasses import dataclass, asdict
 from typing import Optional, Tuple
 from datetime import datetime
+from ultralytics import YOLO
 
 
 @dataclass
@@ -13,12 +14,17 @@ class PreprocessConfig:
     input_video: str
     out_dir: str
     crop_box: Optional[Tuple[int, int, int, int]] = None
-    template_image: Optional[str] = None
+    use_yolo: bool = False
+    yolo_model: str = "yolov8n.pt"
+    yolo_conf: float = 0.5
     normalize_lighting: bool = False
     clahe_clip_limit: float = 2.0
     clahe_grid_size: int = 8
     max_frames: Optional[int] = None
-    export_png: bool = False  # now optional, video export is the default
+    export_png: bool = True
+    export_video: bool = True          
+    video_codec: str = "mp4v"          
+    video_name: str = "processed.mp4"  
 
 
 @dataclass
@@ -27,12 +33,14 @@ class VideoMetadata:
     fps: float
     frame_count: int
     original_size: Tuple[int, int]
-    crop_box: Optional[Tuple[int, int, int, int]]
+    crop_mode: str
     normalize_lighting: bool
     exported_frames: int
-    output_video: str
+    output_dir: str
+    export_format: str
     started_at: str
     finished_at: str
+    video_file: Optional[str] = None   
 
 
 def ensure_dir(path: str):
@@ -59,59 +67,89 @@ def apply_light_normalization(frame: np.ndarray, clip_limit: float = 2.0, grid_s
     return cv2.cvtColor(lab2, cv2.COLOR_LAB2BGR)
 
 
+def detect_and_crop(frame, model, conf=0.5):
+    results = model(frame)[0]
+    boxes = results.boxes.xyxy.cpu().numpy()
+    confs = results.boxes.conf.cpu().numpy()
+    classes = results.boxes.cls.cpu().numpy()
+
+    if len(boxes) == 0:
+        return frame
+
+    person_idxs = [i for i, c in enumerate(classes) if int(c) == 0 and confs[i] >= conf]
+    if not person_idxs:
+        return frame
+
+    best_idx = max(person_idxs, key=lambda i: boxes[i][0])
+    x1, y1, x2, y2 = boxes[best_idx].astype(int)
+    return frame[y1:y2, x1:x2]
+
+
 def preprocess_video(cfg: PreprocessConfig) -> VideoMetadata:
     ensure_dir(cfg.out_dir)
+    frames_dir = os.path.join(cfg.out_dir, "frames")
+    ensure_dir(frames_dir)
 
     cap = cv2.VideoCapture(cfg.input_video)
     if not cap.isOpened():
         raise RuntimeError(f"Could not open video: {cfg.input_video}")
 
-    fps = cap.get(cv2.CAP_PROP_FPS)
+    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
 
-    crop_box = cfg.crop_box
-    started = datetime.utcnow().isoformat()
-    max_frames = cfg.max_frames if cfg.max_frames is not None else total
+    crop_mode = "none"
+    yolo_model = None
+    if cfg.use_yolo:
+        crop_mode = "YOLO"
+        yolo_model = YOLO(cfg.yolo_model)
+    elif cfg.crop_box is not None:
+        crop_mode = "manual"
 
     video_writer = None
-    out_video_path = os.path.join(cfg.out_dir, "processed.mp4")
+    video_path = None
+    if cfg.export_video:
+        video_path = os.path.join(cfg.out_dir, cfg.video_name)
+        fourcc = cv2.VideoWriter_fourcc(*cfg.video_codec)
+        video_writer = cv2.VideoWriter(video_path, fourcc, fps, (width, height))
+
     count_exported = 0
+    started = datetime.utcnow().isoformat()
+    max_frames = cfg.max_frames if cfg.max_frames is not None else total
 
     for i in range(min(total, max_frames)):
         ok, frame = cap.read()
         if not ok or frame is None:
             break
 
-        # apply crop
-        if crop_box is not None:
-            x, y, w_box, h_box = crop_box
+        if cfg.use_yolo:
+            frame = detect_and_crop(frame, yolo_model, cfg.yolo_conf)
+        elif cfg.crop_box is not None:
+            x, y, w, h = cfg.crop_box
             x = max(0, min(x, width - 1))
             y = max(0, min(y, height - 1))
-            w_box = max(1, min(w_box, width - x))
-            h_box = max(1, min(h_box, height - y))
-            frame = frame[y:y+h_box, x:x+w_box]
+            w = max(1, min(w, width - x))
+            h = max(1, min(h, height - y))
+            frame = frame[y:y + h, x:x + w]
 
-        # normalize lighting if enabled
         if cfg.normalize_lighting:
             frame = apply_light_normalization(frame, cfg.clahe_clip_limit, cfg.clahe_grid_size)
 
-        # initialize writer with correct frame size (only once)
-        if video_writer is None:
-            frame_h, frame_w = frame.shape[:2]
-            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-            video_writer = cv2.VideoWriter(out_video_path, fourcc, fps, (frame_w, frame_h))
-            if not video_writer.isOpened():
-                # fallback to avi if mp4 fails
-                out_video_path = os.path.join(cfg.out_dir, "processed.avi")
-                fourcc = cv2.VideoWriter_fourcc(*"XVID")
-                video_writer = cv2.VideoWriter(out_video_path, fourcc, fps, (frame_w, frame_h))
-                if not video_writer.isOpened():
-                    raise RuntimeError("Failed to initialize video writer for both MP4 and AVI.")
-
-        video_writer.write(frame)
+        # save frames
+        ext = "png" if cfg.export_png else "jpg"
+        out_path = os.path.join(frames_dir, f"frame_{i:06d}.{ext}")
+        if cfg.export_png:
+            cv2.imwrite(out_path, frame, [cv2.IMWRITE_PNG_COMPRESSION, 3])
+        else:
+            cv2.imwrite(out_path, frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
         count_exported += 1
+
+        
+        if video_writer:
+            if (frame.shape[1], frame.shape[0]) != (width, height):
+                frame = cv2.resize(frame, (width, height))
+            video_writer.write(frame)
 
     cap.release()
     if video_writer:
@@ -124,17 +162,17 @@ def preprocess_video(cfg: PreprocessConfig) -> VideoMetadata:
         fps=float(fps),
         frame_count=total,
         original_size=(width, height),
-        crop_box=crop_box,
+        crop_mode=crop_mode,
         normalize_lighting=cfg.normalize_lighting,
         exported_frames=count_exported,
-        output_video=out_video_path,
+        output_dir=cfg.out_dir,
+        export_format="PNG" if cfg.export_png else "JPG",
         started_at=started,
-        finished_at=finished
+        finished_at=finished,
+        video_file=video_path
     )
-
     with open(os.path.join(cfg.out_dir, "metadata.json"), "w") as f:
         json.dump(asdict(meta), f, indent=2)
-
     return meta
 
 
